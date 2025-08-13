@@ -260,6 +260,9 @@ type worker struct {
 	skipSealHook func(*task) bool                   // Method to decide whether skipping the sealing.
 	fullTaskHook func()                             // Method to call before pushing the full sealing task.
 	resubmitHook func(time.Duration, time.Duration) // Method to call upon updating resubmitting interval.
+
+	// For immediate block generation
+	waitForNewTxs chan struct{}
 }
 
 // compare and swap lock for mining thread
@@ -289,6 +292,7 @@ func newWorker(config *Config, chainConfig *params.ChainConfig, engine consensus
 		startCh:            make(chan struct{}, 1),
 		resubmitIntervalCh: make(chan time.Duration),
 		resubmitAdjustCh:   make(chan *intervalAdjust, resubmitAdjustChanSize),
+		waitForNewTxs:      make(chan struct{}, 1),
 	}
 	// Subscribe NewTxsEvent for tx pool
 	worker.txsSub = eth.TxPool().SubscribeNewTxsEvent(worker.txsCh)
@@ -602,7 +606,13 @@ func (w *worker) mainLoop() {
 			if metaminer.IsPoW() {
 				w.commitWork(req.interrupt, req.noempty, req.timestamp)
 			} else {
-				w.commitWork(nil, req.noempty, req.timestamp)
+				if !params.ImmediateBlockGeneration {
+					w.commitWork(nil, req.noempty, req.timestamp)
+				} else {
+					go func() {
+						w.commitWork(nil, req.noempty, req.timestamp)
+					}()
+				}
 			}
 
 		case req := <-w.getWorkCh:
@@ -682,6 +692,11 @@ func (w *worker) mainLoop() {
 				// by clique. Of course the advance sealing(empty submission) is disabled.
 				if w.chainConfig.Clique != nil && w.chainConfig.Clique.Period == 0 {
 					w.commitWork(nil, false, time.Now().Unix())
+				} else if params.ImmediateBlockGeneration {
+					select {
+					case w.waitForNewTxs <- struct{}{}:
+					default:
+					}
 				}
 			}
 			atomic.AddInt32(&w.newTxs, int32(len(ev.Txs)))
@@ -1239,51 +1254,124 @@ func (w *worker) throttleMining(ts []int64) (int64, int64) {
 }
 
 func (w *worker) commitTransactionsEx(env *environment, interrupt *int32, tstart time.Time) bool {
-
 	// committed transactions
 	committedTxs := map[common.Hash]*types.Transaction{}
 
-	// Fill the block with all available pending transactions.
-	pending := w.eth.TxPool().Pending(true)
+	if !params.ImmediateBlockGeneration {
+		// Fill the block with all available pending transactions.
+		pending := w.eth.TxPool().Pending(true)
 
-	// Short circuit if there is no available pending transactions
-	if len(pending) != 0 {
-
-		// using new simple round-robin ordering instead of old one.
-		if params.PrefetchCount == 0 {
-			// remove processed txs from 'pending'
-			if len(committedTxs) > 0 {
-				for k, x := range pending {
-					var z types.Transactions
-					for _, y := range x {
-						if _, ok := committedTxs[y.Hash()]; !ok {
-							z = append(z, y)
+		// Short circuit if there is no available pending transactions
+		if len(pending) != 0 {
+			// using new simple round-robin ordering instead of old one.
+			if params.PrefetchCount == 0 {
+				// remove processed txs from 'pending'
+				if len(committedTxs) > 0 {
+					for k, x := range pending {
+						var z types.Transactions
+						for _, y := range x {
+							if _, ok := committedTxs[y.Hash()]; !ok {
+								z = append(z, y)
+							}
+						}
+						if len(z) > 0 {
+							pending[k] = z
+						} else {
+							delete(pending, k)
 						}
 					}
-					if len(z) > 0 {
-						pending[k] = z
-					} else {
-						delete(pending, k)
-					}
+				}
+
+				txs := types.NewTransactionsByPriceAndNonce(env.signer, pending, env.header.BaseFee)
+				if err := w.commitTransactions(env, txs, interrupt, &tstart, committedTxs); err != nil {
+					return true
+				}
+			} else {
+				txs := NewTxOrderer(pending, committedTxs)
+				if err := w.commitTransactionsSimple(env, txs, interrupt, &tstart); err != nil {
+					return true
 				}
 			}
 
-			txs := types.NewTransactionsByPriceAndNonce(env.signer, pending, env.header.BaseFee)
-			if err := w.commitTransactions(env, txs, interrupt, &tstart, committedTxs); err != nil {
-				return true
-			}
+		}
+
+		time.Sleep(time.Until(*env.till))
+
+		log.Debug("Block", "number", env.header.Number.Int64(), "elapsed", common.PrettyDuration(time.Since(tstart)), "txs", len(committedTxs))
+	} else {
+		buildImmediately := false
+		minWaitTime := 100 * time.Millisecond
+
+		ts := w.ancestorTimes(env.header.Number)
+		if dt, pt := w.throttleMining(ts); dt > 0 && pt < 1 {
+			log.Debug("Metadium: too many blocks", "ahead", dt)
 		} else {
-			txs := NewTxOrderer(pending, committedTxs)
-			if err := w.commitTransactionsSimple(env, txs, interrupt, &tstart); err != nil {
-				return true
+			buildImmediately = true
+		}
+
+		for {
+			select {
+			case <-w.waitForNewTxs:
+			default:
+			}
+
+			// Fill the block with all available pending transactions.
+			pending := w.eth.TxPool().Pending(true)
+
+			// using new simple round-robin ordering instead of old one.
+			if params.PrefetchCount == 0 {
+				// remove processed txs from 'pending'
+				if len(committedTxs) > 0 {
+					for k, x := range pending {
+						var z types.Transactions
+						for _, y := range x {
+							if _, ok := committedTxs[y.Hash()]; !ok {
+								z = append(z, y)
+							}
+						}
+						if len(z) > 0 {
+							pending[k] = z
+						} else {
+							delete(pending, k)
+						}
+					}
+				}
+
+				txs := types.NewTransactionsByPriceAndNonce(env.signer, pending, env.header.BaseFee)
+				if err := w.commitTransactions(env, txs, interrupt, &tstart, committedTxs); err != nil {
+					return true
+				}
+			} else {
+				txs := NewTxOrderer(pending, committedTxs)
+				if err := w.commitTransactionsSimple(env, txs, interrupt, &tstart); err != nil {
+					return true
+				}
+			}
+
+			if buildImmediately && time.Since(tstart).Milliseconds() >= minWaitTime.Milliseconds() && len(committedTxs) > 0 {
+				break
+			}
+
+			d := time.Until(*env.till)
+			if buildImmediately && len(committedTxs) > 0 {
+				d = time.Until(tstart.Add(minWaitTime))
+			}
+			if d < 0 {
+				d = 0
+			}
+			done := false
+			select {
+			case <-w.waitForNewTxs:
+			case <-time.After(d):
+				done = true
+			}
+			if done {
+				break
 			}
 		}
 
+		log.Debug("Block", "number", env.header.Number.Int64(), "elapsed", common.PrettyDuration(time.Since(tstart)), "txs", len(committedTxs))
 	}
-
-	time.Sleep(time.Until(*env.till))
-
-	log.Debug("Block", "number", env.header.Number.Int64(), "elapsed", common.PrettyDuration(time.Since(tstart)), "txs", len(committedTxs))
 
 	return false
 }
@@ -1654,6 +1742,9 @@ func (w *worker) commitWork(interrupt *int32, noempty bool, timestamp int64) {
 		timestamp: uint64(timestamp),
 		coinbase:  coinbase,
 	})
+	if err != nil {
+		return
+	}
 	if !metaminer.IsPoW() { // Metadium
 		if coinbase, err := metaminer.GetCoinbase(work.header.Number); err == nil {
 			work.coinbase = coinbase
@@ -1664,9 +1755,6 @@ func (w *worker) commitWork(interrupt *int32, noempty bool, timestamp int64) {
 			work.trsListMap = trsListMap
 			work.trsSubscribe = trsSubscribe
 		}
-	}
-	if err != nil {
-		return
 	}
 
 	if !metaminer.IsPoW() { // Metadium

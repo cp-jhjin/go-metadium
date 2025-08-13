@@ -920,6 +920,10 @@ var (
 		Usage: "Time to leave for block data transfer in ms",
 		Value: params.BlockTrailTime,
 	}
+	ImmediateBlockGeneration = cli.BoolFlag{
+		Name:  "metadium.block.immediate",
+		Usage: "Generate blocks immediately without waiting for scheduled interval",
+	}
 )
 
 var (
@@ -1985,6 +1989,9 @@ func SetMetadiumConfig(ctx *cli.Context, stack *node.Node, cfg *eth.Config) {
 	}
 	if ctx.GlobalIsSet(BlockTrailTime.Name) {
 		params.BlockTrailTime = ctx.GlobalInt64(BlockTrailTime.Name)
+	}
+	if ctx.GlobalIsSet(ImmediateBlockGeneration.Name) {
+		params.ImmediateBlockGeneration = ctx.GlobalBool(ImmediateBlockGeneration.Name)
 	}
 
 	if params.ConsensusMethod == params.ConsensusInvalid {

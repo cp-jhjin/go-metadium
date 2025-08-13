@@ -202,4 +202,7 @@ var (
 	BlockMinBuildTime    int64 = 300  // Minimum block generation time in ms
 	BlockMinBuildTxs     int64 = 2500 // Minimum txs in a block with pending txs
 	BlockTrailTime       int64 = 300  // Time to leave for block data transfer transfer in ms
+
+	// If true, generate blocks immediately (subject to throttling) rather than waiting on scheduled intervals
+	ImmediateBlockGeneration bool = false
 )
