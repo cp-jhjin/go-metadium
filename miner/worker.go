@@ -1348,25 +1348,22 @@ func (w *worker) commitTransactionsEx(env *environment, interrupt *int32, tstart
 				}
 			}
 
-			if buildImmediately && time.Since(tstart).Milliseconds() >= minWaitTime.Milliseconds() && len(committedTxs) > 0 {
-				break
-			}
-
-			d := time.Until(*env.till)
+			d := time.Until(tstart.Add(1 * time.Second))
 			if buildImmediately && len(committedTxs) > 0 {
 				d = time.Until(tstart.Add(minWaitTime))
+			} else if len(committedTxs) == 0 {
+				d = time.Until(tstart.Add(time.Duration(params.MaxIdleBlockInterval) * time.Second))
 			}
 			if d < 0 {
 				d = 0
 			}
-			done := false
+			if time.Since(tstart) >= d {
+				break
+			}
+
 			select {
 			case <-w.waitForNewTxs:
 			case <-time.After(d):
-				done = true
-			}
-			if done {
-				break
 			}
 		}
 
